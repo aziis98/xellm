@@ -58,6 +58,31 @@ Profiling `xellm` on `LFM3-1.7B-QAD-Q4_0` exposed an unexpected bottleneck:
 - **Stage 2 (~0.82 ms):** Select the **top-128** candidates (`0.1%` of vocab) in one linear pass and re-score only those 128 rows against the **exact mmap'd `Q6_K` weights** in `F32`, overwriting `logits[id]`.
 - Preserves exact `Q6_K` logits for greedy and top-k/top-p sampling at a fraction of the cost.
 
+Quantization blocks of 32 run along the **`E = 2,048` dot-product axis** (64 blocks/row), while `q4_8row` packs **8 consecutive vocab rows** together per block so one 256-bit YMM register computes 8 logits in parallel:
+
+```text
+  Hidden vector h (E = 2,048 floats -> 64 Q8_0 blocks of 32 int8s):
+                  ◄────────────────────── E = 2,048 (64 blocks of 32) ──────────────────────►
+                  ┌────────┬────────┬────────┬───      ───┬────────┐
+             h =  │ X[0]   │ X[1]   │ X[2]   │    ...     │ X[63]  │  each X[b] = 32 int8 + 1 f32 scale
+                  └────────┴────────┴────────┴───      ───┴────────┘
+                      │        │        │                     │       (elementwise block dot products,
+                      ▼        ▼        ▼                     ▼        summed across b = 0..63)
+  LM Head W (V = 128,000 rows x E = 2,048 cols):
+          ▲       ┌────────┬────────┬────────┬───      ───┬────────┐
+          │ row 0 │ blk 0  │ blk 1  │ blk 2  │    ...     │ blk 63 │ ──► logit[0]
+          │ row 1 │ blk 0  │ blk 1  │ blk 2  │    ...     │ blk 63 │ ──► logit[1]
+          │  ...  │  ...   │  ...   │  ...   │            │  ...   │        :         } packed 8 rows together
+          │ row 7 │ blk 0  │ blk 1  │ blk 2  │    ...     │ blk 63 │ ──► logit[7]     } in q4_8row (1 YMM)
+  V = 128,000     ├────────┼────────┼────────┼───      ───┼────────┤
+          │ row 8 │ blk 0  │ blk 1  │ blk 2  │    ...     │ blk 63 │ ──► logit[8]
+          │  ...  │  ...   │  ...   │  ...   │            │  ...   │
+          ▼ 127999│ blk 0  │ blk 1  │ blk 2  │    ...     │ blk 63 │ ──► logit[127999]
+                  └────────┴────────┴────────┴───      ───┴────────┘
+                  └─ 32 ─┘
+                  1 Q4_0 block = 32 x 4-bit weights (16 B) + 1 fp16 scale (2 B) = 18 B
+```
+
 ### 3. `MADV_HUGEPAGE` + 2 MiB-aligned weight arena
 - All repacked weights (927.9 MiB total, 0% bloat vs raw `Q4_0` + 140.6 MiB coarse LM head) live in a single 2 MiB-aligned `MADV_HUGEPAGE` allocation to avoid Haswell's small-dTLB thrashing.
 
